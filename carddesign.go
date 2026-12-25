@@ -66,6 +66,11 @@ type Layer struct {
 	Look   string  `json:"look,omitempty"`  // "" | "gold" | "shine" (moving gold): letters, or the rim of a photo
 	Shape  string  `json:"shape,omitempty"` // photo frame: "" | "soft" | "circle" | "arch" | "leaf" | "heart" | "diamond"
 	Aim    float64 `json:"aim,omitempty"`   // part of the photo in the frame, -50 to 50
+
+	AimY *float64 `json:"aim_y,omitempty"` // up and down, nil = Aim
+	Zoom float64  `json:"zoom,omitempty"`  // size of the photo in the frame, 1 to 5, 0 = 1
+
+	Loud bool `json:"loud,omitempty"` // video with its own sound
 }
 
 // Page [Public]: one screen of a card.
@@ -83,6 +88,13 @@ type Design struct {
 	Look   string  `json:"look,omitempty"`
 	Layers []Layer `json:"layers"`
 	Pages  []Page  `json:"pages,omitempty"` // the second page and the ones after it
+	Song   *Song   `json:"song,omitempty"`
+}
+
+// Song [Public]: music of a card, it repeats.
+type Song struct {
+	URL  string `json:"url"`
+	Name string `json:"name,omitempty"`
 }
 
 // Card [Public]: one version of a card; Code is shown instead of the design.
@@ -296,6 +308,9 @@ func (m *Module) check(card *Card) error {
 	if len(d.Pages) >= maxPages {
 		return Problem(fmt.Sprintf("%d pages at most.", maxPages))
 	}
+	if d.Song != nil && (!m.own(d.Song.URL) || len(d.Song.Name) > 300) {
+		return Problem("Upload the music with the button.")
+	}
 	first := Page{d.Color, d.Color2, d.Look, d.Layers}
 	if err := m.checkPage(&first); err != nil {
 		return err
@@ -324,7 +339,7 @@ func (m *Module) checkPage(d *Page) error {
 		l := &d.Layers[i]
 		l.Text = strings.ReplaceAll(strings.ToValidUTF8(l.Text, ""), "\x00", "")
 		in := func(value, from, to float64) bool { return value >= from && value <= to } // false for NaN
-		if !in(l.X, -100, 100) || !in(l.Y, -100, 100) || !in(l.W, 1, 200) || !in(l.Turn, -360, 360) || !in(l.Size, 0, 60) || !in(l.Clear, 0, 95) || !in(l.Delay, 0, 30) || !in(l.Aim, -50, 50) {
+		if !in(l.X, -100, 100) || !in(l.Y, -100, 100) || !in(l.W, 1, 200) || !in(l.Turn, -360, 360) || !in(l.Size, 0, 60) || !in(l.Clear, 0, 95) || !in(l.Delay, 0, 30) || !in(l.Aim, -50, 50) || l.AimY != nil && !in(*l.AimY, -50, 50) || l.Zoom != 0 && !in(l.Zoom, 1, 5) {
 			return Problem(fmt.Sprintf("Piece %d is too big or too far away.", i+1))
 		}
 		if l.Color != "" && !colorText.MatchString(l.Color) || !fontText.MatchString(l.Font) || !slices.Contains(motions, l.Motion) || !slices.Contains(aligns, l.Align) || !slices.Contains(looks, l.Look) || !slices.Contains(shapes, l.Shape) {

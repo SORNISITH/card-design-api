@@ -51,7 +51,7 @@ carddesignapi.Config{Start: carddesignapi.Design{Color: "#6e1836", Layers: []car
 	{Kind: "text", Text: "{names}", X: 6, Y: 35, W: 88, Size: 11, Font: "serif", Color: "#e6b985", Motion: "rise"},
 }}}
 
-fileapi.Config{MaxSize: 20 << 20, Types: []string{"image/jpeg", "image/png", "image/gif", "image/webp", "image/svg+xml", "video/mp4", "video/webm"}}
+fileapi.Config{MaxSize: 20 << 20, Types: []string{"image/jpeg", "image/png", "image/gif", "image/webp", "image/svg+xml", "video/mp4", "video/webm", "audio/mpeg"}}
 
 // before a file is deleted
 used, err := cards.Uses(ctx, "/api/files/ID")
@@ -72,7 +72,9 @@ carddesignapi.Design{
 | `Design.Look` `Page.Look` | `""` one color, `"fade"`, `"glow"`, `"moving"`: from `Color` to `Color2`; `"gold"` |
 | `Layer.Look` | `""`, `"gold"`, `"shine"` = moving gold: letters, or the rim of a photo |
 | `Layer.Shape` | `""`, `"soft"`, `"circle"`, `"arch"`, `"leaf"`, `"heart"`, `"diamond"` |
-| `Layer.Aim` | `-50` to `50`: part of the photo in the frame |
+| `Layer.Aim` `Layer.AimY` `Layer.Zoom` | `-50` to `50`, `1` to `5`: part of the photo in the frame |
+| `Layer.Loud` | `true`: video with its own sound |
+| `Design.Song` | `&carddesignapi.Song{URL: "/api/files/ID", Name: "Our song"}`: repeats; browsers start it after a tap |
 | `Layer.Motion` | `""`, `"fade"`, `"rise"`, `"grow"`, `"sway"`, `"float"`, `"spin"`, `"beat"` |
 
 Own code of a designer, `{{names}}` is filled in:
