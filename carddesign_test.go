@@ -1,0 +1,134 @@
+package carddesignapi
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	dbconnector "github.com/SORNISITH/db-connector"
+	"github.com/gin-gonic/gin"
+)
+
+func eachDatabase(t *testing.T, test func(t *testing.T, db *sql.DB, dialect string)) {
+	gin.SetMode(gin.TestMode)
+	for dialect, dsn := range map[string]string{"sqlite": filepath.Join(t.TempDir(), "a.db"), "postgres": os.Getenv("CARD_POSTGRES_DSN"), "mysql": os.Getenv("CARD_MYSQL_DSN")} {
+		t.Run(dialect, func(t *testing.T) {
+			if dsn == "" {
+				t.Skip("no database")
+			}
+			db, err := dbconnector.Open(t.Context(), dbconnector.Config{Dialect: dbconnector.Dialect(dialect), DSN: dsn})
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { db.Close() })
+			_, _ = db.DB.Exec("DROP TABLE IF EXISTS nz_cards")
+			_, _ = db.DB.Exec("DROP TABLE IF EXISTS nz_cards_shelf")
+			test(t, db.DB, dialect)
+		})
+	}
+}
+
+func TestCards(t *testing.T) {
+	eachDatabase(t, func(t *testing.T, db *sql.DB, dialect string) {
+		r, saved := gin.New(), 0
+		m := New(Config{DB: db, Dialect: dialect, Router: r, Keep: 2, OnSave: func(context.Context, Card) { saved++ }, Start: Design{Layers: []Layer{{Kind: "text", Text: "Hi {guest}", W: 50}}},
+			Allow: func(c *gin.Context, id string) (Access, bool) {
+				who := c.Query("as")
+				return Access{Designer: who == "shop", Premium: who == "vip", Values: map[string]string{"guest": "Ann"}}, who != "" && id == "e1"
+			}})
+		if err := m.Init(); err != nil {
+			t.Fatal(err)
+		}
+		call := func(method, path, body string, status int) string {
+			t.Helper()
+			w := httptest.NewRecorder()
+			r.ServeHTTP(w, httptest.NewRequest(method, "/api/cards/"+path, strings.NewReader(body)))
+			if w.Code != status {
+				t.Errorf("%s %s %s: %d, want %d: %s", method, path, body, w.Code, status, w.Body)
+			}
+			return w.Body.String()
+		}
+		call("GET", "e1", "", 404)
+		call("GET", "e2?as=ann", "", 404)
+		call("PUT", "e1", `{}`, 404)
+		if text := call("GET", "e1?as=ann", "", 200); !strings.Contains(text, "Hi {guest}") || !strings.Contains(text, `"version":0`) {
+			t.Error(text)
+		}
+		good := `"design":{"color":"#ffeedd","layers":[{"kind":"text","text":"</script><b>{guest}","w":50},{"kind":"picture","url":"/api/files/AB_C?w=800","w":100,"fill":true}]}`
+		call("PUT", "e1?as=ann", `{`+good+`}`, 200)
+		call("PUT", "e1?as=ann", `{`+good+`}`, 409)
+		call("PUT", "e1?as=ann", `{"version":1,"code":"<script>",`+good+`}`, 403)
+		for _, wrong := range []string{`{"kind":"picture","url":"https://evil.example.com/a","w":9}`, `{"kind":"picture","url":"/api/files/../../x","w":9}`, `{"kind":"picture","url":"javascript:alert(1)","w":9}`, `{"kind":"html","w":9}`, `{"kind":"text","w":0}`, `{"kind":"text","w":9,"x":1e9}`,
+			`{"kind":"text","w":9,"color":"red;}"}`, `{"kind":"text","w":9,"font":"a;b"}`, `{"kind":"text","w":9,"motion":"x"}`, `{"kind":"text","w":9,"text":"` + strings.Repeat("a", maxText+1) + `"}`} {
+			call("PUT", "e1?as=ann", `{"version":1,"design":{"color":"#ffffff","layers":[`+wrong+`]}}`, 400)
+		}
+		call("PUT", "e1?as=ann", `{"version":1,"design":{"color":"url(x)"}}`, 400)
+		page, err := m.Show(t.Context(), "e1", map[string]string{"guest": "</script>Bo"})
+		if err != nil || strings.Count(string(page), "</script>") != 1 {
+			t.Error(page, err)
+		}
+		if used, err := m.Uses(t.Context(), "/api/files/AB_C"); !used || err != nil {
+			t.Error("the file is used", err)
+		}
+		if used, err := m.Uses(t.Context(), "/api/files/ABxC"); used || err != nil {
+			t.Error("the file is not used", err)
+		}
+		call("PUT", "e1?as=shop", `{"version":1,"code":"<h1 title=\"{{guest}}\">{{guest}}</h1>",`+good+`}`, 200)
+		page, err = m.Show(t.Context(), "e1", map[string]string{"guest": `"><img onerror=x>`, "names": `"N`})
+		if text := string(page); err != nil || !strings.Contains(text, `sandbox="allow-scripts"`) || strings.Contains(text, "allow-same-origin") || strings.Contains(text, "<img") || strings.Contains(text, "&lt;img") || strings.Contains(text, `"N"`) {
+			t.Error(page, err)
+		}
+		call("PUT", "e1?as=ann", `{"version":2,`+good+`}`, 403)
+		var list []struct{ Version int64 }
+		call("PUT", "e1?as=shop", `{"version":2,`+good+`}`, 200)
+		if err := json.Unmarshal([]byte(call("GET", "e1/versions?as=ann", "", 200)), &list); err != nil || len(list) != 2 || list[0].Version != 3 {
+			t.Error(list, err)
+		}
+		call("GET", "e1/versions/2?as=ann", "", 200)
+		call("GET", "e1/versions/1?as=ann", "", 404)
+		call("GET", "e1/versions/2", "", 404)
+		if saved != 3 {
+			t.Error("OnSave: ", saved)
+		}
+		// The shelf: a template and a part of the designer.
+		part := `{"kind":"picture","name":"Rose","group":"Flowers","url":"/api/files/ROSE","level":"premium"}`
+		call("POST", "e1/shelf?as=ann", part, 404)
+		call("POST", "e1/shelf?as=shop", `{"kind":"picture","name":"x","url":"https://evil.example.com/a"}`, 400)
+		call("POST", "e1/shelf?as=shop", `{"kind":"template","name":"x","level":"vip"}`, 400)
+		call("POST", "e1/shelf?as=shop", part, 200)
+		var item Item
+		if err := json.Unmarshal([]byte(call("POST", "e1/shelf?as=shop", `{"kind":"template","name":"Garden"}`, 200)), &item); err != nil || item.Level != Off {
+			t.Fatal(item, err)
+		}
+		if text := call("GET", "e1/shelf?as=ann", "", 200); text != "[]" {
+			t.Error("a normal user sees: ", text)
+		}
+		if text := call("GET", "e1/shelf?as=vip", "", 200); !strings.Contains(text, "Rose") || strings.Contains(text, "Garden") {
+			t.Error("a premium user sees: ", text)
+		}
+		call("POST", "e1/use/"+item.ID+"?as=vip", "", 404)
+		call("PUT", "e1/shelf/"+item.ID+"?as=vip", `{"name":"Garden","level":"free"}`, 404)
+		call("PUT", "e1/shelf/"+item.ID+"?as=shop", `{"name":"Garden","level":"free"}`, 204)
+		if text := call("POST", "e1/use/"+item.ID+"?as=ann", "", 200); !strings.Contains(text, `"version":4`) {
+			t.Error(text)
+		}
+		if used, err := m.Uses(t.Context(), "/api/files/ROSE"); !used || err != nil {
+			t.Error("the part is used", err)
+		}
+		call("DELETE", "e1/shelf/"+item.ID+"?as=ann", "", 404)
+		call("DELETE", "e1/shelf/"+item.ID+"?as=shop", "", 204)
+		call("DELETE", "e1/shelf/"+item.ID+"?as=shop", "", 404)
+		if err := m.Delete(t.Context(), "e1"); err != nil {
+			t.Error(err)
+		}
+		if _, err := m.Card(t.Context(), "e1"); !errors.Is(err, ErrNotFound) {
+			t.Error(err)
+		}
+	})
+}
