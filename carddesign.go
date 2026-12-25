@@ -28,7 +28,8 @@ import (
 )
 
 const (
-	maxLayers = 60
+	maxLayers = 60 // pieces of one page
+	maxPages  = 10
 	maxText   = 2000   // letters of one layer
 	maxCode   = 300000 // bytes
 )
@@ -62,12 +63,26 @@ type Layer struct {
 	Clear  float64 `json:"clear,omitempty"` // 0 (default) to 95, 50 is half transparent
 	Motion string  `json:"motion,omitempty"`
 	Delay  float64 `json:"delay,omitempty"` // seconds
+	Look   string  `json:"look,omitempty"`  // "" | "gold" | "shine" (moving gold): letters, or the rim of a photo
+	Shape  string  `json:"shape,omitempty"` // photo frame: "" | "soft" | "circle" | "arch" | "leaf" | "heart" | "diamond"
+	Aim    float64 `json:"aim,omitempty"`   // part of the photo in the frame, -50 to 50
 }
 
-// Design [Public]: a card made of layers, the first one is at the back.
+// Page [Public]: one screen of a card.
+type Page struct {
+	Color  string  `json:"color"`
+	Color2 string  `json:"color2,omitempty"` // second color of "fade", "glow" and "moving"
+	Look   string  `json:"look,omitempty"`   // "" | "fade" | "glow" | "moving" | "gold"
+	Layers []Layer `json:"layers"`
+}
+
+// Design [Public]: a card made of layers, the first one is at the back; guests scroll down to Pages.
 type Design struct {
 	Color  string  `json:"color"`
+	Color2 string  `json:"color2,omitempty"`
+	Look   string  `json:"look,omitempty"`
 	Layers []Layer `json:"layers"`
+	Pages  []Page  `json:"pages,omitempty"` // the second page and the ones after it
 }
 
 // Card [Public]: one version of a card; Code is shown instead of the design.
@@ -134,6 +149,9 @@ var (
 	linkText  = regexp.MustCompile(`^[A-Za-z0-9._-]+(\?[a-z]=[A-Za-z0-9]+)?$`)
 	motions   = []string{"", "fade", "rise", "grow", "sway", "float", "spin", "beat"}
 	aligns    = []string{"", "center", "left", "right"}
+	looks     = []string{"", "gold", "shine"}
+	shapes    = []string{"", "soft", "circle", "arch", "leaf", "heart", "diamond"}
+	grounds   = []string{"", "fade", "glow", "moving", "gold"}
 )
 
 // New [Public]: creates the module.
@@ -275,23 +293,41 @@ func (m *Module) check(card *Card) error {
 	}
 	card.Code = strings.ReplaceAll(strings.ToValidUTF8(card.Code, ""), "\x00", "")
 	d := &card.Design
+	if len(d.Pages) >= maxPages {
+		return Problem(fmt.Sprintf("%d pages at most.", maxPages))
+	}
+	first := Page{d.Color, d.Color2, d.Look, d.Layers}
+	if err := m.checkPage(&first); err != nil {
+		return err
+	}
+	d.Color, d.Color2, d.Look, d.Layers = first.Color, first.Color2, first.Look, first.Layers
+	for i := range d.Pages {
+		if err := m.checkPage(&d.Pages[i]); err != nil {
+			return Problem(fmt.Sprintf("Page %d: %s", i+2, err))
+		}
+	}
+	return nil
+}
+
+// checkPage [Private]: cleans and checks one page.
+func (m *Module) checkPage(d *Page) error {
 	if d.Layers == nil {
 		d.Layers = []Layer{}
 	}
 	if d.Color == "" {
 		d.Color = "#ffffff"
 	}
-	if !colorText.MatchString(d.Color) || len(d.Layers) > maxLayers {
+	if !colorText.MatchString(d.Color) || d.Color2 != "" && !colorText.MatchString(d.Color2) || !slices.Contains(grounds, d.Look) || len(d.Layers) > maxLayers {
 		return Problem(fmt.Sprintf("The color is like #aa3300, and %d pieces at most.", maxLayers))
 	}
 	for i := range d.Layers {
 		l := &d.Layers[i]
 		l.Text = strings.ReplaceAll(strings.ToValidUTF8(l.Text, ""), "\x00", "")
 		in := func(value, from, to float64) bool { return value >= from && value <= to } // false for NaN
-		if !in(l.X, -100, 100) || !in(l.Y, -100, 100) || !in(l.W, 1, 200) || !in(l.Turn, -360, 360) || !in(l.Size, 0, 60) || !in(l.Clear, 0, 95) || !in(l.Delay, 0, 30) {
+		if !in(l.X, -100, 100) || !in(l.Y, -100, 100) || !in(l.W, 1, 200) || !in(l.Turn, -360, 360) || !in(l.Size, 0, 60) || !in(l.Clear, 0, 95) || !in(l.Delay, 0, 30) || !in(l.Aim, -50, 50) {
 			return Problem(fmt.Sprintf("Piece %d is too big or too far away.", i+1))
 		}
-		if l.Color != "" && !colorText.MatchString(l.Color) || !fontText.MatchString(l.Font) || !slices.Contains(motions, l.Motion) || !slices.Contains(aligns, l.Align) {
+		if l.Color != "" && !colorText.MatchString(l.Color) || !fontText.MatchString(l.Font) || !slices.Contains(motions, l.Motion) || !slices.Contains(aligns, l.Align) || !slices.Contains(looks, l.Look) || !slices.Contains(shapes, l.Shape) {
 			return Problem(fmt.Sprintf("Piece %d has a wrong color, font or motion.", i+1))
 		}
 		switch l.Kind {
@@ -299,7 +335,7 @@ func (m *Module) check(card *Card) error {
 			if len([]rune(l.Text)) > maxText {
 				return Problem(fmt.Sprintf("Text %d is too long, %d letters at most.", i+1, maxText))
 			}
-			l.URL, l.Fill = "", false
+			l.URL, l.Fill, l.Shape = "", false, ""
 		case "picture", "video":
 			// Only own files: a picture from another website could follow the guests.
 			if !m.own(l.URL) {

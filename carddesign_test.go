@@ -69,6 +69,10 @@ func TestCards(t *testing.T) {
 			call("PUT", "e1?as=ann", `{"version":1,"design":{"color":"#ffffff","layers":[`+wrong+`]}}`, 400)
 		}
 		call("PUT", "e1?as=ann", `{"version":1,"design":{"color":"url(x)"}}`, 400)
+		for _, wrong := range []string{`"look":"url(x)"`, `"color2":"red"`, `"pages":[{"color":"red"}]`, `"pages":[{"layers":[{"kind":"picture","url":"https://evil.example.com/a","w":9}]}]`, `"pages":[{"layers":[{"kind":"text","w":9,"look":"x"}]}]`,
+			`"pages":[{"layers":[{"kind":"picture","url":"/api/files/A","w":9,"shape":"x\""}]}]`, `"pages":[` + strings.Repeat("{},", maxPages-1) + `{}]`} {
+			call("PUT", "e1?as=ann", `{"version":1,"design":{"color":"#ffffff",`+wrong+`}}`, 400)
+		}
 		page, err := m.Show(t.Context(), "e1", map[string]string{"guest": "</script>Bo"})
 		if err != nil || strings.Count(string(page), "</script>") != 1 {
 			t.Error(page, err)
@@ -124,6 +128,13 @@ func TestCards(t *testing.T) {
 		call("DELETE", "e1/shelf/"+item.ID+"?as=ann", "", 404)
 		call("DELETE", "e1/shelf/"+item.ID+"?as=shop", "", 204)
 		call("DELETE", "e1/shelf/"+item.ID+"?as=shop", "", 404)
+		text := call("PUT", "e1?as=shop", `{"version":4,"design":{"color":"#6e1836","color2":"#aa3300","look":"moving","layers":[{"kind":"text","text":"Ann","w":50,"look":"shine"}],"pages":[{},{"look":"gold","layers":[{"kind":"picture","url":"/api/files/SECOND","w":50,"shape":"arch","look":"gold","aim":-20}]}]}}`, 200)
+		if !strings.Contains(text, `"look":"moving"`) || !strings.Contains(text, `"pages":[{"color":"#ffffff","layers":[]},{"color":"#ffffff","look":"gold"`) || !strings.Contains(text, `"shape":"arch"`) {
+			t.Error("pages: ", text)
+		}
+		if used, err := m.Uses(t.Context(), "/api/files/SECOND"); !used || err != nil {
+			t.Error("the photo on page 3 is used", err)
+		}
 		if err := m.Delete(t.Context(), "e1"); err != nil {
 			t.Error(err)
 		}

@@ -1,6 +1,6 @@
 # card-design-api: Cards that people design by themselves
 
-Saves cards made of texts, pictures, SVG and videos, with earlier versions. Designers put parts and templates on a shelf for normal or premium users. Every card fills in names and dates by itself. Works with SQLite, PostgreSQL and MySQL.
+Saves cards made of texts, pictures, SVG and videos on one or more pages, with earlier versions. Designers put parts and templates on a shelf for normal or premium users. Every card fills in names and dates by itself. Works with SQLite, PostgreSQL and MySQL.
 
 ## Configuration
 
@@ -51,11 +51,29 @@ carddesignapi.Config{Start: carddesignapi.Design{Color: "#6e1836", Layers: []car
 	{Kind: "text", Text: "{names}", X: 6, Y: 35, W: 88, Size: 11, Font: "serif", Color: "#e6b985", Motion: "rise"},
 }}}
 
-fileapi.Config{MaxSize: 20 << 20, Types: []string{"image/jpeg", "image/png", "image/webp", "image/svg+xml", "video/mp4", "video/webm"}}
+fileapi.Config{MaxSize: 20 << 20, Types: []string{"image/jpeg", "image/png", "image/gif", "image/webp", "image/svg+xml", "video/mp4", "video/webm"}}
 
 // before a file is deleted
 used, err := cards.Uses(ctx, "/api/files/ID")
 ```
+
+```go
+carddesignapi.Design{
+	Color: "#6e1836", Color2: "#d98b5f", Look: "moving",
+	Layers: []carddesignapi.Layer{{Kind: "text", Text: "{names}", X: 6, Y: 35, W: 88, Size: 11, Look: "shine"}},
+	Pages: []carddesignapi.Page{{Look: "gold", Layers: []carddesignapi.Layer{
+		{Kind: "picture", URL: "/api/files/ID", X: 22, Y: 22, W: 56, Shape: "arch", Look: "gold"},
+	}}},
+}
+```
+
+| Field | Values |
+| --- | --- |
+| `Design.Look` `Page.Look` | `""` one color, `"fade"`, `"glow"`, `"moving"`: from `Color` to `Color2`; `"gold"` |
+| `Layer.Look` | `""`, `"gold"`, `"shine"` = moving gold: letters, or the rim of a photo |
+| `Layer.Shape` | `""`, `"soft"`, `"circle"`, `"arch"`, `"leaf"`, `"heart"`, `"diamond"` |
+| `Layer.Aim` | `-50` to `50`: part of the photo in the frame |
+| `Layer.Motion` | `""`, `"fade"`, `"rise"`, `"grow"`, `"sway"`, `"float"`, `"spin"`, `"beat"` |
 
 Own code of a designer, `{{names}}` is filled in:
 
@@ -92,6 +110,6 @@ Own code of a designer, `{{names}}` is filled in:
 
 ## Limits
 
-- 60 pieces on a card, 2000 items on the shelf, 300 KB of own code.
+- 10 pages, 60 pieces on a page, 2000 items on the shelf, 300 KB of own code.
 - Premium parts are hidden from other users, but a person who knows the address of a file can use it.
 - A template keeps the pictures of its card: take out photos of customers first.
