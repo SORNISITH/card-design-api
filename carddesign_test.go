@@ -5,9 +5,11 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"html"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 
@@ -87,6 +89,21 @@ func TestCards(t *testing.T) {
 		page, err = m.Show(t.Context(), "e1", map[string]string{"guest": `"><img onerror=x>`, "names": `"N`})
 		if text := string(page); err != nil || !strings.Contains(text, `sandbox="allow-scripts"`) || strings.Contains(text, "allow-same-origin") || strings.Contains(text, "<img") || strings.Contains(text, "&lt;img") || strings.Contains(text, `"N"`) {
 			t.Error(page, err)
+		}
+		frame := html.UnescapeString(regexp.MustCompile(`src="/api/cards/([^"]+)"`).FindStringSubmatch(string(page))[1])
+		if text := call("GET", frame, "", 200); text != `<h1 title="&#34;&gt;&lt;img onerror=x&gt;">&#34;&gt;&lt;img onerror=x&gt;</h1>` {
+			t.Error(text)
+		}
+		call("GET", frame+"0", "", 404)
+		call("GET", strings.Replace(frame, "v=", "v=e", 1), "", 404)
+		call("GET", "e1/code", "", 404)
+		for name, value := range map[string]string{"Sec-Fetch-Dest": "document", "Sec-Fetch-Site": "cross-site", "Sec-Fetch-Mode": "navigate"} {
+			w, q := httptest.NewRecorder(), httptest.NewRequest("GET", "/api/cards/"+frame, nil)
+			q.Header.Set(name, value)
+			r.ServeHTTP(w, q)
+			if want := map[bool]int{true: 200, false: 404}[name == "Sec-Fetch-Mode"]; w.Code != want || want == 200 && w.Header().Get("Content-Security-Policy") != "sandbox allow-scripts; frame-ancestors 'self'" {
+				t.Error(name, w.Code, w.Header())
+			}
 		}
 		call("PUT", "e1?as=ann", `{"version":2,`+good+`}`, 403)
 		var list []struct{ Version int64 }

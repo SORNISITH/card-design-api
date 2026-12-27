@@ -10,13 +10,18 @@ package carddesignapi
 
 import (
 	"context"
+	"crypto/sha256"
 	"database/sql"
+	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"html"
 	"html/template"
 	"log/slog"
+	"net/http"
+	"net/url"
 	"regexp"
 	"slices"
 	"strconv"
@@ -150,6 +155,7 @@ type row struct {
 // Module [Public]: saves and shows cards.
 type Module struct {
 	config Config
+	base   string // of the router group
 	table  dbtable.Table[row]
 	shelf  dbtable.Table[Item]
 }
@@ -204,8 +210,12 @@ func (m *Module) Init() error {
 	if c.Allow == nil {
 		return errors.New("card-design-api: Allow is required")
 	}
+	if group, ok := c.Router.(interface{ BasePath() string }); ok {
+		m.base = strings.TrimRight(group.BasePath(), "/")
+	}
 	c.Router.GET(c.Prefix+"/:id", m.handleGet)
 	c.Router.PUT(c.Prefix+"/:id", m.handleSave)
+	c.Router.GET(c.Prefix+"/:id/code", m.handleCode)
 	c.Router.GET(c.Prefix+"/:id/versions", m.handleVersions)
 	c.Router.GET(c.Prefix+"/:id/versions/:version", m.handleVersion)
 	c.Router.GET(c.Prefix+"/:id/shelf", m.handleShelf)
@@ -383,7 +393,7 @@ func (m *Module) Show(ctx context.Context, id string, values map[string]string) 
 		return "", err
 	}
 	if card.Code != "" {
-		return template.HTML(frame(card.Code, values)), nil
+		return template.HTML(m.frame(card, values)), nil
 	}
 	// json.Marshal writes < as \u003c, so a text cannot end the script.
 	data, err := json.Marshal(gin.H{"design": card.Design, "values": values})
@@ -398,11 +408,48 @@ func (m *Module) Show(ctx context.Context, id string, values map[string]string) 
 }
 
 // frame [Private]: puts code into a closed frame: it cannot read the page, the cookies or the guest list.
-func frame(code string, values map[string]string) string {
+func (m *Module) frame(card Card, values map[string]string) string {
+	source := `srcdoc="` + html.EscapeString(fill(card.Code, values)) + `"`
+	if m.config.Router != nil {
+		// Its own address: a frame with srcdoc gets the rules for scripts from the page around it.
+		data, _ := json.Marshal(values) // texts only, never fails
+		sent := base64.RawURLEncoding.EncodeToString(data)
+		source = `src="` + html.EscapeString(m.base+m.config.Prefix+"/"+url.PathEscape(card.ID)+"/code?v="+sent+"&k="+codeKey(card.Code, sent)) + `"`
+	}
+	return `<iframe class="nz-code" sandbox="allow-scripts" allow="autoplay" title="` + html.EscapeString(values["names"]) + `" ` + source + `></iframe>`
+}
+
+// fill [Private]: puts the values into the code, as text.
+func fill(code string, values map[string]string) string {
 	pairs := make([]string, 0, 2*len(values))
 	for name, value := range values {
 		pairs = append(pairs, "{{"+name+"}}", html.EscapeString(value))
 	}
-	code = strings.NewReplacer(pairs...).Replace(code)
-	return `<iframe class="nz-code" sandbox="allow-scripts" allow="autoplay" title="` + html.EscapeString(values["names"]) + `" srcdoc="` + html.EscapeString(code) + `"></iframe>`
+	return strings.NewReplacer(pairs...).Replace(code)
+}
+
+// codeKey [Private]: only who has seen the card knows it.
+func codeKey(code, sent string) string {
+	sum := sha256.Sum256([]byte(code + "\x00" + sent))
+	return hex.EncodeToString(sum[:16])
+}
+
+// handleCode [Route]: GET /api/cards/:id/code, the own code of a card, only inside the frame of Show
+func (m *Module) handleCode(c *gin.Context) {
+	c.Header("Cache-Control", "no-store")
+	card, err := m.Card(c.Request.Context(), c.Param("id"))
+	if err != nil && !errors.Is(err, ErrNotFound) {
+		_ = c.Error(err)
+		c.Status(http.StatusInternalServerError)
+		return
+	}
+	var values map[string]string
+	data, wrong := base64.RawURLEncoding.DecodeString(c.Query("v"))
+	from, into := c.GetHeader("Sec-Fetch-Site"), c.GetHeader("Sec-Fetch-Dest")
+	if err != nil || card.Code == "" || c.Query("k") != codeKey(card.Code, c.Query("v")) || wrong != nil || json.Unmarshal(data, &values) != nil || from != "" && from != "same-origin" || into != "" && into != "iframe" {
+		c.Status(http.StatusNotFound)
+		return
+	}
+	c.Header("Content-Security-Policy", "sandbox allow-scripts; frame-ancestors 'self'")
+	c.Data(http.StatusOK, "text/html; charset=utf-8", []byte(fill(card.Code, values)))
 }

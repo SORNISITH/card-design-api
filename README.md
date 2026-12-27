@@ -98,6 +98,7 @@ Own code of a designer, `{{names}}` is filled in:
 | Method | Path | Returns |
 | --- | --- | --- |
 | `GET` `PUT` | `/api/cards/:id` | card, values; saves a new version, `409` when it is older |
+| `GET` | `/api/cards/:id/code` | own code, only inside the frame that `Show` makes |
 | `GET` | `/api/cards/:id/versions` `/versions/:version` | earlier versions |
 | `GET` | `/api/cards/:id/shelf` | parts and templates for this user |
 | `POST` | `/api/cards/:id/shelf` `{"kind": "picture", "name": "Rose", "group": "Flowers", "level": "free", "url": "/api/files/ID"}` | new part; `"kind": "template"` copies this card; designers only |
