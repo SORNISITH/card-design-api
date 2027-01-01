@@ -20,6 +20,7 @@ import (
 	"html"
 	"html/template"
 	"log/slog"
+	"math"
 	"net/http"
 	"net/url"
 	"regexp"
@@ -150,6 +151,15 @@ type row struct {
 	Design    string `db:"design"`
 	Code      string `db:"code"`
 	CreatedAt int64  `db:"created_at"`
+	Linked    bool   `db:"linked,index"` // false: its files are not in the table of links yet
+}
+
+// link [Private]: a file in one version of a card.
+type link struct {
+	ID      string `db:"id,key,size=64"` // hash of the version and the file
+	CardID  string `db:"card_id,size=60,index"`
+	Version int64  `db:"version"`
+	File    string `db:"file,size=191,index"` // the part after Config.Files
 }
 
 // Module [Public]: saves and shows cards.
@@ -158,6 +168,8 @@ type Module struct {
 	base   string // of the router group
 	table  dbtable.Table[row]
 	shelf  dbtable.Table[Item]
+	links  dbtable.Table[link]
+	file   *regexp.Regexp // the address of a file in a design or in code
 }
 
 var (
@@ -190,7 +202,8 @@ func New(config Config) *Module {
 	if config.Logger == nil {
 		config.Logger = slog.Default()
 	}
-	return &Module{config: config, table: dbtable.Table[row]{DB: config.DB, Dialect: config.Dialect, Name: config.Table}, shelf: dbtable.Table[Item]{DB: config.DB, Dialect: config.Dialect, Name: config.Table + "_shelf"}}
+	return &Module{config: config, table: dbtable.Table[row]{DB: config.DB, Dialect: config.Dialect, Name: config.Table}, shelf: dbtable.Table[Item]{DB: config.DB, Dialect: config.Dialect, Name: config.Table + "_shelf"},
+		links: dbtable.Table[link]{DB: config.DB, Dialect: config.Dialect, Name: config.Table + "_links"}, file: regexp.MustCompile(regexp.QuoteMeta(config.Files) + `/([A-Za-z0-9_-]{1,191})`)}
 }
 
 // Init [Public]: creates the table and mounts the routes.
@@ -201,9 +214,10 @@ func (m *Module) Init() error {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 	defer cancel()
-	if err := errors.Join(m.table.Sync(ctx), m.shelf.Sync(ctx)); err != nil {
+	if err := errors.Join(m.table.Sync(ctx), m.shelf.Sync(ctx), m.links.Sync(ctx)); err != nil {
 		return err
 	}
+	m.linkOld(ctx)
 	if c.Router == nil {
 		return nil
 	}
@@ -277,14 +291,17 @@ func (m *Module) keep(ctx context.Context, card Card) (Card, error) {
 	}
 	card.Version++
 	card.SavedAt = time.Now()
-	err = m.table.Insert(ctx, row{Key: card.ID + " " + strconv.FormatInt(card.Version, 10), CardID: card.ID, Version: card.Version, Design: string(design), Code: card.Code, CreatedAt: card.SavedAt.UnixMilli()})
-	if err != nil {
+	saved := row{Key: card.ID + " " + strconv.FormatInt(card.Version, 10), CardID: card.ID, Version: card.Version, Design: string(design), Code: card.Code, CreatedAt: card.SavedAt.UnixMilli()}
+	if err = m.table.Insert(ctx, saved); err != nil {
 		if now, again := m.Card(ctx, card.ID); again == nil && now.Version >= card.Version {
 			return card, ErrOld
 		}
 		return card, err
 	}
-	if _, err := m.table.Exec(ctx, "DELETE FROM {t} WHERE card_id = ? AND version <= ?", card.ID, card.Version-int64(m.config.Keep)); err != nil {
+	if err := m.saveLinks(ctx, saved); err != nil { // Uses reads the card itself until this works
+		m.config.Logger.Error("card-design-api: save links", "error", err)
+	}
+	if err := m.drop(ctx, card.ID, card.Version-int64(m.config.Keep)); err != nil {
 		m.config.Logger.Error("card-design-api: delete old versions", "error", err)
 	}
 	return card, nil
@@ -292,15 +309,68 @@ func (m *Module) keep(ctx context.Context, card Card) (Card, error) {
 
 // Delete [Public]: deletes a card with all versions.
 func (m *Module) Delete(ctx context.Context, id string) error {
-	_, err := m.table.Exec(ctx, "DELETE FROM {t} WHERE card_id = ?", id)
+	return m.drop(ctx, id, math.MaxInt64)
+}
+
+// drop [Private]: deletes the versions of a card up to this one; links go last, so a used file never looks free.
+func (m *Module) drop(ctx context.Context, id string, version int64) error {
+	_, err := m.table.Exec(ctx, "DELETE FROM {t} WHERE card_id = ? AND version <= ?", id, version)
+	if err == nil {
+		_, err = m.links.Exec(ctx, "DELETE FROM {t} WHERE card_id = ? AND version <= ?", id, version)
+	}
 	return err
+}
+
+// saveLinks [Private]: saves the files of a version, then marks the version.
+func (m *Module) saveLinks(ctx context.Context, r row) error {
+	if _, err := m.links.Exec(ctx, "DELETE FROM {t} WHERE card_id = ? AND version = ?", r.CardID, r.Version); err != nil {
+		return err
+	}
+	files := map[string]bool{}
+	for _, found := range m.file.FindAllStringSubmatch(r.Design+"\n"+r.Code, -1) {
+		files[found[1]] = true
+	}
+	for file := range files {
+		if err := m.links.Insert(ctx, link{fmt.Sprintf("%x", sha256.Sum256([]byte(r.Key+"\x00"+file))), r.CardID, r.Version, file}); err != nil {
+			return err
+		}
+	}
+	_, err := m.table.Exec(ctx, "UPDATE {t} SET linked = ? WHERE id = ?", true, r.Key)
+	return err
+}
+
+// linkOld [Private]: saves the links of cards from before the table of links; what does not fit in the time of Init comes at the next start.
+func (m *Module) linkOld(ctx context.Context) {
+	ctx, cancel := context.WithTimeout(ctx, 20*time.Second)
+	defer cancel()
+	for {
+		rows, err := m.table.Find(ctx, "WHERE linked = ? LIMIT 100", false)
+		for _, r := range rows {
+			if err == nil {
+				err = m.saveLinks(ctx, r)
+			}
+		}
+		if err != nil {
+			m.config.Logger.Warn("card-design-api: links of old cards, goes on at the next start", "error", err)
+		}
+		if err != nil || len(rows) == 0 {
+			return
+		}
+	}
 }
 
 // Uses [Public]: reports if the shelf or any version of any card has this file: "/api/files/ID".
 func (m *Module) Uses(ctx context.Context, link string) (bool, error) {
-	// shortcut: reads all cards, keep the links in a table of their own from about 10,000 cards on.
+	where, args := "", []any{}
+	if found := m.file.FindStringSubmatch(link); found != nil && found[0] == link {
+		links, err := m.links.Find(ctx, "WHERE file = ? LIMIT 1", found[1])
+		if err != nil || len(links) > 0 {
+			return len(links) > 0, err
+		}
+		where, args = "linked = ? AND ", []any{false}
+	}
 	like := "%" + strings.NewReplacer("!", "!!", "%", "!%", "_", "!_").Replace(link) + "%"
-	rows, err := m.table.Find(ctx, "WHERE design LIKE ? ESCAPE '!' OR code LIKE ? ESCAPE '!' LIMIT 1", like, like)
+	rows, err := m.table.Find(ctx, "WHERE "+where+"(design LIKE ? ESCAPE '!' OR code LIKE ? ESCAPE '!') LIMIT 1", append(args, like, like)...)
 	if err != nil || len(rows) > 0 {
 		return len(rows) > 0, err
 	}

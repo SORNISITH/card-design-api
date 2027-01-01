@@ -31,6 +31,7 @@ func eachDatabase(t *testing.T, test func(t *testing.T, db *sql.DB, dialect stri
 			t.Cleanup(func() { db.Close() })
 			_, _ = db.DB.Exec("DROP TABLE IF EXISTS nz_cards")
 			_, _ = db.DB.Exec("DROP TABLE IF EXISTS nz_cards_shelf")
+			_, _ = db.DB.Exec("DROP TABLE IF EXISTS nz_cards_links")
 			test(t, db.DB, dialect)
 		})
 	}
@@ -160,6 +161,58 @@ func TestCards(t *testing.T) {
 		}
 		if _, err := m.Card(t.Context(), "e1"); !errors.Is(err, ErrNotFound) {
 			t.Error(err)
+		}
+	})
+}
+
+func TestLinks(t *testing.T) {
+	eachDatabase(t, func(t *testing.T, db *sql.DB, dialect string) {
+		ctx, m := t.Context(), New(Config{DB: db, Dialect: dialect, Keep: 2})
+		if err := m.Init(); err != nil {
+			t.Fatal(err)
+		}
+		uses := func(file string, want bool) {
+			t.Helper()
+			if used, err := m.Uses(ctx, file); used != want || err != nil {
+				t.Errorf("%s: %v, want %v, %v", file, used, want, err)
+			}
+		}
+		// A card from before the links: found before and after the next start.
+		if err := m.table.Insert(ctx, row{Key: "old 1", CardID: "old", Version: 1, Design: `{"song":{"url":"/api/files/OLD"}}`, Code: `<img src="/api/files/CODE?w=800">`}); err != nil {
+			t.Fatal(err)
+		}
+		uses("/api/files/OLD", true)
+		uses("/api/files/CODE", true)
+		uses("/api/files/CODE?w=800", true)
+		if err := m.Init(); err != nil {
+			t.Fatal(err)
+		}
+		if left, err := m.table.Find(ctx, "WHERE linked = ?", false); err != nil || len(left) != 0 {
+			t.Fatal(left, err)
+		}
+		uses("/api/files/OLD", true)
+		uses("/api/files/CODE", true)
+		uses("/api/files/COD", false)
+		// Keep is 2: the first picture is free after the third version.
+		card := Card{ID: "new", Code: `<img src="/api/files/ONE"><img src="/api/files/ONE">`}
+		for _, code := range []string{"two", "three"} {
+			var err error
+			if card, err = m.Save(ctx, card); err != nil {
+				t.Fatal(err)
+			}
+			uses("/api/files/ONE", true)
+			card.Code = code
+		}
+		if _, err := m.Save(ctx, card); err != nil {
+			t.Fatal(err)
+		}
+		uses("/api/files/ONE", false)
+		if err := m.Delete(ctx, "old"); err != nil {
+			t.Fatal(err)
+		}
+		uses("/api/files/OLD", false)
+		if left, err := m.links.Find(ctx, ""); err != nil || len(left) != 0 {
+			t.Error(left, err)
 		}
 	})
 }
